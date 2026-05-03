@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"log"
 	"math/rand"
@@ -79,6 +80,37 @@ type LogEntry struct {
 	Command string
 }
 
+func (rf *Raft) persist() {
+	data := struct {
+		CurrentTerm int
+		VotedFor    int
+		Log         []LogEntry
+	}{rf.currentTerm, rf.votedFor, rf.log}
+
+	file, _ := os.Create(fmt.Sprintf("node_%d.state", rf.id))
+	json.NewEncoder(file).Encode(data)
+	file.Sync()
+	file.Close()
+}
+
+func (rf *Raft) readPersist() {
+	file, err := os.Open(fmt.Sprintf("node_%d.state", rf.id))
+	if err != nil {
+		return
+	}
+	defer file.Close()
+
+	var data struct {
+		CurrentTerm int
+		VotedFor    int
+		Log         []LogEntry
+	}
+	json.NewDecoder(file).Decode(&data)
+	rf.currentTerm = data.CurrentTerm
+	rf.votedFor = data.VotedFor
+	rf.log = data.Log
+}
+
 func (rf *Raft) runStateMachine() {
 	for {
 		time.Sleep(10 * time.Millisecond)
@@ -120,6 +152,7 @@ func (rf *Raft) SubmitCommand(command string) {
 	}
 
 	rf.log = append(rf.log, entry)
+	rf.persist()
 
 	newIndex := len(rf.log) - 1
 	fmt.Printf("\n[CLIENT] Received Command: '%s'. Appended to Leader's Log at Index %d\n", command, newIndex)
@@ -142,6 +175,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		rf.currentTerm = args.Term
 		rf.state = Follower
 		rf.votedFor = -1
+		rf.persist()
 	}
 
 	reply.Term = rf.currentTerm
@@ -158,6 +192,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 
 	rf.log = rf.log[:args.PrevLogIndex+1]
 	rf.log = append(rf.log, args.Entries...)
+	rf.persist()
 
 	if args.LeaderCommit > rf.commitIndex {
 		lastNewIndex := len(rf.log) - 1
@@ -190,6 +225,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) erro
 		rf.currentTerm = args.Term
 		rf.state = Follower
 		rf.votedFor = -1
+		rf.persist()
 	}
 
 	lastLogIndex := len(rf.log) - 1
@@ -209,6 +245,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) erro
 		rf.votedFor = args.CandidateID
 		rf.lastHeartbeat = time.Now()
 		reply.VoteGranted = true
+		rf.persist()
 		fmt.Printf("[VOTE] Granted vote to Node %d for Term %d\n", args.CandidateID, args.Term)
 	} else {
 		fmt.Printf("[VOTE] Rejected Node %d for Term %d (Already voted for Node %d)\n", args.CandidateID, args.Term, rf.votedFor)
@@ -226,6 +263,7 @@ func (rf *Raft) startElection() {
 	rf.votedFor = rf.id
 	savedTerm := rf.currentTerm
 	rf.lastHeartbeat = time.Now()
+	rf.persist()
 	rf.mu.Unlock()
 
 	fmt.Printf("\n[TIMEOUT] Starting election for Term %d\n", savedTerm)
@@ -270,6 +308,7 @@ func (rf *Raft) startElection() {
 				rf.currentTerm = reply.Term
 				rf.state = Follower
 				rf.votedFor = -1
+				rf.persist()
 			}
 		}(peer)
 	}
@@ -347,7 +386,7 @@ func (rf *Raft) runHeartbeat() {
 				rf.mu.Lock()
 				defer rf.mu.Unlock()
 
-				if rf.state != Leader || reply.Term != args.Term {
+				if rf.state != Leader || rf.currentTerm != args.Term {
 					return
 				}
 
@@ -374,6 +413,7 @@ func (rf *Raft) runHeartbeat() {
 					rf.currentTerm = reply.Term
 					rf.state = Follower
 					rf.votedFor = -1
+					rf.persist()
 				} else {
 					rf.nextIndex[p]--
 					fmt.Printf("[SYNC] Backing up nextIndex for Node %s to %d\n", p, rf.nextIndex[p])
@@ -422,6 +462,8 @@ func main() {
 		}
 	}()
 
+	rf.readPersist()
+
 	go rf.runElectionTimer()
 	go rf.runHeartbeat()
 	go rf.runStateMachine()
@@ -430,7 +472,8 @@ func main() {
 	for scanner.Scan() {
 		text := scanner.Text()
 
-		if text == "log" {
+		switch text {
+		case "LOG":
 			rf.mu.RLock()
 			fmt.Printf("\n--- NODE %d LOG ---\n", rf.id)
 			for i, entry := range rf.log {
@@ -438,7 +481,7 @@ func main() {
 			}
 			fmt.Printf("-------------------\n\n")
 			rf.mu.RUnlock()
-		} else if text == "db" {
+		case "DB":
 			rf.mu.RLock()
 			fmt.Printf("\n--- NODE %d DATABASE ---\n", rf.id)
 			for k, v := range rf.kvStore {
@@ -446,7 +489,7 @@ func main() {
 			}
 			fmt.Printf("------------------------\n\n")
 			rf.mu.RUnlock()
-		} else {
+		default:
 			rf.SubmitCommand(text)
 		}
 	}
