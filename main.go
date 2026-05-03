@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,7 +22,13 @@ const (
 	Leader
 )
 
-type RequestVoteArgs struct{ Term, CandidateID int }
+type RequestVoteArgs struct {
+	Term        int
+	CandidateID int
+
+	LastLogIndex int
+	LastLogTerm  int
+}
 
 type RequestVoteReply struct {
 	Term        int
@@ -32,12 +39,11 @@ type AppendEntriesArgs struct {
 	Term     int
 	LeaderID int
 
-	// The Raft Consistency Check variables
 	PrevLogIndex int
 	PrevLogTerm  int
 
-	Entries      []LogEntry // The actual data being sent
-	LeaderCommit int        // What index the leader has safely committed
+	Entries      []LogEntry
+	LeaderCommit int
 }
 
 type AppendEntriesReply struct {
@@ -51,19 +57,20 @@ type Raft struct {
 	id    int
 	peers []string
 
-	// Persistent state (Must survive crashes)
 	currentTerm int
 	votedFor    int
-	log         []LogEntry // NEW: The actual database array
+	log         []LogEntry
 
-	// Volatile state (Rebuilt on boot)
 	state         State
 	lastHeartbeat time.Time
 
-	commitIndex int // NEW: Highest log entry known to be safely stored on a majority
-	lastApplied int // NEW: Highest log entry actually applied to our user app
+	commitIndex int
+	lastApplied int
 
 	kvStore map[string]string
+
+	nextIndex  map[string]int
+	matchIndex map[string]int
 }
 
 type LogEntry struct {
@@ -80,19 +87,16 @@ func (rf *Raft) runStateMachine() {
 			rf.lastApplied++
 			entry := rf.log[rf.lastApplied]
 
-			// Parse the command
 			cmdStr := strings.ReplaceAll(entry.Command, "=", " ")
 			parts := strings.Fields(cmdStr)
 
 			if len(parts) > 0 {
-				// Make it case-insensitive (accepts "SET" or "set")
 				if len(parts) == 3 && strings.ToUpper(parts[0]) == "SET" {
 					key := parts[1]
 					val := parts[2]
 					rf.kvStore[key] = val
 					fmt.Printf("\n[DATABASE] Node %d officially applied %s -> %s to State Machine!\n", rf.id, key, val)
 				} else {
-					// NEW: Tell us if the parser rejected the command!
 					fmt.Printf("\n[WARNING] State Machine ignored invalid command: '%s'\n", entry.Command)
 				}
 			}
@@ -101,38 +105,29 @@ func (rf *Raft) runStateMachine() {
 	}
 }
 
-// SubmitCommand is how the outside world talks to our database.
 func (rf *Raft) SubmitCommand(command string) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
-	// 1. Only the Leader is allowed to accept new data
 	if rf.state != Leader {
-		// In a real system, we would reply: "I'm not the leader, go talk to Node X"
 		return
 	}
 
-	// 2. Wrap the command in a LogEntry with the current term
 	entry := LogEntry{
 		Term:    rf.currentTerm,
 		Command: command,
 	}
 
-	// 3. Append it to our own local log
 	rf.log = append(rf.log, entry)
 
 	newIndex := len(rf.log) - 1
 	fmt.Printf("\n[CLIENT] Received Command: '%s'. Appended to Leader's Log at Index %d\n", command, newIndex)
-
-	// Note: We don't send it to followers immediately!
-	// We just let the background heartbeat loop pick it up naturally.
 }
 
 func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) error {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
-	// 1. Reject older terms
 	if args.Term < rf.currentTerm {
 		reply.Term = rf.currentTerm
 		reply.Success = false
@@ -141,7 +136,6 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 
 	rf.lastHeartbeat = time.Now()
 
-	// 2. State Change: If we are a Candidate and see a valid Leader, step down
 	if args.Term > rf.currentTerm || rf.state == Candidate {
 		fmt.Printf("[STATE] Stepping down to FOLLOWER. Recognized Node %d as Leader for Term %d\n", args.LeaderID, args.Term)
 		rf.currentTerm = args.Term
@@ -152,13 +146,11 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	reply.Term = rf.currentTerm
 
 	if args.PrevLogIndex >= len(rf.log) {
-		// "I am missing data. Go back and send me older entries!"
 		reply.Success = false
 		return nil
 	}
 
 	if rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
-		// "We have a conflict! My data here is corrupted/uncommitted."
 		reply.Success = false
 		return nil
 	}
@@ -185,7 +177,6 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) erro
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
-	// 1. Reject older terms
 	if args.Term < rf.currentTerm {
 		fmt.Printf("[VOTE] Rejected Node %d for Term %d (My Term is higher: %d)\n", args.CandidateID, args.Term, rf.currentTerm)
 		reply.Term = rf.currentTerm
@@ -193,7 +184,6 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) erro
 		return nil
 	}
 
-	// 2. State Change: If candidate has a higher term, step down immediately
 	if args.Term > rf.currentTerm {
 		fmt.Printf("[STATE] Stepping down to FOLLOWER. Node %d initiated newer Term %d\n", args.CandidateID, args.Term)
 		rf.currentTerm = args.Term
@@ -201,9 +191,19 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) erro
 		rf.votedFor = -1
 	}
 
+	lastLogIndex := len(rf.log) - 1
+	lastLogTerm := rf.log[lastLogIndex].Term
+
+	candidateUpToDate := args.LastLogTerm > lastLogTerm ||
+		(args.LastLogTerm == lastLogTerm && args.LastLogIndex >= lastLogIndex)
+
+	if !candidateUpToDate {
+		reply.VoteGranted = false
+		return nil
+	}
+
 	reply.Term = rf.currentTerm
 
-	// 3. Grant or Reject based on who we already voted for
 	if rf.votedFor == -1 || rf.votedFor == args.CandidateID {
 		rf.votedFor = args.CandidateID
 		rf.lastHeartbeat = time.Now()
@@ -219,6 +219,8 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) erro
 func (rf *Raft) startElection() {
 	rf.mu.Lock()
 	rf.state = Candidate
+	lastIndex := len(rf.log) - 1
+	lastTerm := rf.log[lastIndex].Term
 	rf.currentTerm++
 	rf.votedFor = rf.id
 	savedTerm := rf.currentTerm
@@ -227,15 +229,13 @@ func (rf *Raft) startElection() {
 
 	fmt.Printf("\n[TIMEOUT] Starting election for Term %d\n", savedTerm)
 
-	args := RequestVoteArgs{Term: savedTerm, CandidateID: rf.id}
-	votes := 1
+	args := RequestVoteArgs{Term: savedTerm, LastLogTerm: lastTerm, LastLogIndex: lastIndex, CandidateID: rf.id}
+	var votes int64 = 1
 
 	for _, peer := range rf.peers {
 		go func(p string) {
 			client, err := rpc.Dial("tcp", "localhost:"+p)
 			if err != nil {
-				// Don't print this every time if isolated, but useful to know network is down
-				// fmt.Printf("[NETWORK] Peer %s unreachable\n", p)
 				return
 			}
 			defer client.Close()
@@ -254,10 +254,15 @@ func (rf *Raft) startElection() {
 			}
 
 			if reply.VoteGranted {
-				votes++
-				if votes > (len(rf.peers)+1)/2 {
+				atomic.AddInt64(&votes, 1)
+				if atomic.LoadInt64(&votes) > int64(len(rf.peers)+1)/2 {
 					fmt.Printf(">>> *** WON ELECTION! Node %d is now LEADER for Term %d *** <<<\n", rf.id, rf.currentTerm)
 					rf.state = Leader
+					lastLogIndex := len(rf.log) - 1
+					for _, p := range rf.peers {
+						rf.nextIndex[p] = lastLogIndex + 1
+						rf.matchIndex[p] = 0
+					}
 				}
 			} else if reply.Term > rf.currentTerm {
 				fmt.Printf("[STATE] Stepping down to FOLLOWER. Peer %s replied with higher Term %d\n", p, reply.Term)
@@ -298,32 +303,39 @@ func (rf *Raft) runHeartbeat() {
 			rf.mu.RUnlock()
 			continue
 		}
-
-		term := rf.currentTerm
-		leaderID := rf.id
-		leaderCommit := rf.commitIndex
-
-		prevLogIndex := 0
-		prevLogTerm := rf.log[0].Term
-
-		entries := make([]LogEntry, len(rf.log)-1)
-		copy(entries, rf.log[1:])
-		lastNewIndex := len(rf.log) - 1
 		rf.mu.RUnlock()
 
-		args := AppendEntriesArgs{
-			Term:         term,
-			LeaderID:     leaderID,
-			PrevLogIndex: prevLogIndex,
-			PrevLogTerm:  prevLogTerm,
-			Entries:      entries,
-			LeaderCommit: leaderCommit,
-		}
-
-		successCount := 1
+		var successCount int64 = 1
 
 		for _, peer := range rf.peers {
 			go func(p string) {
+				rf.mu.RLock()
+				if rf.state != Leader {
+					rf.mu.RUnlock()
+					return
+				}
+
+				nextIdx := rf.nextIndex[p]
+				if nextIdx <= 0 {
+					nextIdx = 1
+				}
+
+				prevLogIndex := nextIdx - 1
+				prevLogTerm := rf.log[prevLogIndex].Term
+
+				entries := make([]LogEntry, len(rf.log)-nextIdx)
+				copy(entries, rf.log[nextIdx:])
+
+				args := AppendEntriesArgs{
+					Term:         rf.currentTerm,
+					LeaderID:     rf.id,
+					PrevLogIndex: prevLogIndex,
+					PrevLogTerm:  prevLogTerm,
+					Entries:      entries,
+					LeaderCommit: rf.commitIndex,
+				}
+				rf.mu.RUnlock()
+
 				client, err := rpc.Dial("tcp", "localhost:"+p)
 				if err != nil {
 					return
@@ -336,22 +348,31 @@ func (rf *Raft) runHeartbeat() {
 				rf.mu.Lock()
 				defer rf.mu.Unlock()
 
-				if rf.state != Leader {
+				if rf.state != Leader || reply.Term != args.Term {
 					return
 				}
 
 				if reply.Success {
-					successCount++
-					if successCount > (len(rf.peers)+1)/2 {
-						if lastNewIndex > rf.commitIndex {
-							rf.commitIndex = lastNewIndex
-							fmt.Printf("\n[LEADER COMMIT] Majority reached! Leader advancing CommitIndex to %d\n", rf.commitIndex)
+					rf.matchIndex[p] = args.PrevLogIndex + len(args.Entries)
+					rf.nextIndex[p] = rf.matchIndex[p] + 1
+
+					if len(args.Entries) > 0 {
+						atomic.AddInt64(&successCount, 1)
+						if atomic.LoadInt64(&successCount) > int64((len(rf.peers)+1)/2) {
+							lastSentIndex := args.PrevLogIndex + len(args.Entries)
+							if lastSentIndex > rf.commitIndex {
+								rf.commitIndex = lastSentIndex
+								fmt.Printf("\n[LEADER COMMIT] Majority reached! Advancing CommitIndex to %d\n", rf.commitIndex)
+							}
 						}
 					}
 				} else if reply.Term > rf.currentTerm {
 					rf.currentTerm = reply.Term
 					rf.state = Follower
 					rf.votedFor = -1
+				} else {
+					rf.nextIndex[p]--
+					fmt.Printf("[SYNC] Backing up nextIndex for Node %s to %d\n", p, rf.nextIndex[p])
 				}
 			}(peer)
 		}
@@ -378,6 +399,8 @@ func main() {
 		lastHeartbeat: time.Now(),
 		log:           []LogEntry{{Term: 0, Command: "DUMMY"}},
 		kvStore:       make(map[string]string),
+		nextIndex:     make(map[string]int),
+		matchIndex:    make(map[string]int),
 	}
 
 	rpc.Register(rf)
@@ -399,14 +422,10 @@ func main() {
 	go rf.runHeartbeat()
 	go rf.runStateMachine()
 
-	// Add this import to the top of your file if it isn't there: "bufio"
-
-	// --- NEW: INTERACTIVE TERMINAL ---
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
 		text := scanner.Text()
 
-		// If you type "log", print the current state of the database!
 		if text == "log" {
 			rf.mu.RLock()
 			fmt.Printf("\n--- NODE %d LOG ---\n", rf.id)
@@ -424,7 +443,6 @@ func main() {
 			fmt.Printf("------------------------\n\n")
 			rf.mu.RUnlock()
 		} else {
-			// Otherwise, treat it as a database command
 			rf.SubmitCommand(text)
 		}
 	}
