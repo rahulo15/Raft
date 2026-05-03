@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/rpc"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -284,7 +285,7 @@ func (rf *Raft) runElectionTimer() {
 			continue
 		}
 
-		timeoutDuration := time.Duration(200+rand.Intn(50)) * time.Millisecond
+		timeoutDuration := time.Duration(300+rand.Intn(200)) * time.Millisecond
 		timeElapsed := time.Since(rf.lastHeartbeat)
 		rf.mu.RUnlock()
 
@@ -304,8 +305,6 @@ func (rf *Raft) runHeartbeat() {
 			continue
 		}
 		rf.mu.RUnlock()
-
-		var successCount int64 = 1
 
 		for _, peer := range rf.peers {
 			go func(p string) {
@@ -356,15 +355,20 @@ func (rf *Raft) runHeartbeat() {
 					rf.matchIndex[p] = args.PrevLogIndex + len(args.Entries)
 					rf.nextIndex[p] = rf.matchIndex[p] + 1
 
-					if len(args.Entries) > 0 {
-						atomic.AddInt64(&successCount, 1)
-						if atomic.LoadInt64(&successCount) > int64((len(rf.peers)+1)/2) {
-							lastSentIndex := args.PrevLogIndex + len(args.Entries)
-							if lastSentIndex > rf.commitIndex {
-								rf.commitIndex = lastSentIndex
-								fmt.Printf("\n[LEADER COMMIT] Majority reached! Advancing CommitIndex to %d\n", rf.commitIndex)
-							}
-						}
+					matchIndices := make([]int, 0, len(rf.peers)+1)
+					matchIndices = append(matchIndices, len(rf.log)-1)
+
+					for _, peerID := range rf.peers {
+						matchIndices = append(matchIndices, rf.matchIndex[peerID])
+					}
+
+					sort.Ints(matchIndices)
+
+					majorityIndex := matchIndices[len(matchIndices)/2]
+
+					if majorityIndex > rf.commitIndex && rf.log[majorityIndex].Term == rf.currentTerm {
+						rf.commitIndex = majorityIndex
+						fmt.Printf("\n[LEADER COMMIT] Majority reached! Advancing CommitIndex to %d\n", rf.commitIndex)
 					}
 				} else if reply.Term > rf.currentTerm {
 					rf.currentTerm = reply.Term
