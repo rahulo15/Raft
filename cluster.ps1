@@ -1,20 +1,19 @@
-# cluster.ps1 - Automates booting the 5-Node Raft Cluster
+# cluster5.ps1 - The 5-Node Quorum Test
 
-Write-Host "Booting Raft Cluster..."
+Write-Host "Booting 5-Node Raft Cluster..."
 
-# Node 1
-Start-Process powershell -ArgumentList "-NoExit -Command `"go run main.go 2222 3333 4444 5555`""
-Start-Sleep -Milliseconds 500 # Give it a half second to bind to the port
+Start-Process powershell -ArgumentList "-NoExit -Command `"go run main.go 1111 2222 3333 4444 5555`""
+Start-Sleep -Milliseconds 300 
 
-# Node 2
-Start-Process powershell -ArgumentList "-NoExit -Command `"go run main.go 3333 2222 4444 5555`""
-Start-Sleep -Milliseconds 500
+Start-Process powershell -ArgumentList "-NoExit -Command `"go run main.go 2222 1111 3333 4444 5555`""
+Start-Sleep -Milliseconds 300 
 
-# Node 3
-Start-Process powershell -ArgumentList "-NoExit -Command `"go run main.go 4444 2222 3333 5555`""
-Start-Sleep -Milliseconds 500
+Start-Process powershell -ArgumentList "-NoExit -Command `"go run main.go 3333 1111 2222 4444 5555`""
+Start-Sleep -Milliseconds 300 
 
-# Node 4
-Start-Process powershell -ArgumentList "-NoExit -Command `"go run main.go 5555 2222 3333 4444`""
+Start-Process powershell -ArgumentList "-NoExit -Command `"go run main.go 4444 1111 2222 3333 5555`""
+Start-Sleep -Milliseconds 300 
 
-Write-Host "Cluster booted! Check the new windows."
+Start-Process powershell -ArgumentList "-NoExit -Command `"go run main.go 5555 1111 2222 3333 4444`""
+
+Write-Host "5 Nodes Live."
