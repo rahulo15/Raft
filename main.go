@@ -11,81 +11,93 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 )
 
-type State int
+func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapshotReply) error {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
 
-const (
-	Follower State = iota
-	Candidate
-	Leader
-)
+	reply.Term = rf.currentTerm
+	if args.Term < rf.currentTerm {
+		return nil
+	}
 
-type RequestVoteArgs struct {
-	Term        int
-	CandidateID int
+	rf.lastHeartbeat = time.Now()
+	if args.Term > rf.currentTerm || rf.state == Candidate {
+		rf.currentTerm = args.Term
+		rf.state = Follower
+		rf.votedFor = -1
+		rf.persist()
+	}
 
-	LastLogIndex int
-	LastLogTerm  int
+	if args.LastIncludedIndex <= rf.lastIncludedIndex {
+		return nil
+	}
+
+	arrayIndex := args.LastIncludedIndex - rf.lastIncludedIndex
+	var newLog []LogEntry
+
+	if arrayIndex > 0 && arrayIndex < len(rf.log) && rf.log[arrayIndex].Term == args.LastIncludedTerm {
+		newLog = []LogEntry{{Term: args.LastIncludedTerm, Command: "SNAPSHOT_DUMMY"}}
+		newLog = append(newLog, rf.log[arrayIndex+1:]...)
+	} else {
+		newLog = []LogEntry{{Term: args.LastIncludedTerm, Command: "SNAPSHOT_DUMMY"}}
+	}
+
+	rf.log = newLog
+	rf.lastIncludedIndex = args.LastIncludedIndex
+	rf.lastIncludedTerm = args.LastIncludedTerm
+
+	rf.kvStore = make(map[string]string)
+	for k, v := range args.Data {
+		rf.kvStore[k] = v
+	}
+
+	if rf.commitIndex < rf.lastIncludedIndex {
+		rf.commitIndex = rf.lastIncludedIndex
+	}
+	if rf.lastApplied < rf.lastIncludedIndex {
+		rf.lastApplied = rf.lastIncludedIndex
+	}
+
+	rf.persist()
+
+	fmt.Printf("\n[SNAPSHOT INSTALL] Node %d installed Leader's Snapshot up to Index %d!\n", rf.id, rf.lastIncludedIndex)
+	return nil
 }
 
-type RequestVoteReply struct {
-	Term        int
-	VoteGranted bool
-}
+func (rf *Raft) TakeSnapshot(snapshotIndex int) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
 
-type AppendEntriesArgs struct {
-	Term     int
-	LeaderID int
+	if snapshotIndex <= rf.lastIncludedIndex {
+		return
+	}
 
-	PrevLogIndex int
-	PrevLogTerm  int
+	arrayIndex := snapshotIndex - rf.lastIncludedIndex
 
-	Entries      []LogEntry
-	LeaderCommit int
-}
+	rf.lastIncludedTerm = rf.log[arrayIndex].Term
+	rf.lastIncludedIndex = snapshotIndex
 
-type AppendEntriesReply struct {
-	Term    int
-	Success bool
-}
+	newLog := []LogEntry{{Term: rf.lastIncludedTerm, Command: "SNAPSHOT_DUMMY"}}
+	newLog = append(newLog, rf.log[arrayIndex+1:]...)
+	rf.log = newLog
 
-type Raft struct {
-	mu sync.RWMutex
+	rf.persist()
 
-	id    int
-	peers []string
-
-	currentTerm int
-	votedFor    int
-	log         []LogEntry
-
-	state         State
-	lastHeartbeat time.Time
-
-	commitIndex int
-	lastApplied int
-
-	kvStore map[string]string
-
-	nextIndex  map[string]int
-	matchIndex map[string]int
-}
-
-type LogEntry struct {
-	Term    int
-	Command string
+	fmt.Printf("\n[SNAPSHOT] Log compacted up to Index %d. Physical array shrank to %d items!\n", snapshotIndex, len(rf.log))
 }
 
 func (rf *Raft) persist() {
 	data := struct {
-		CurrentTerm int
-		VotedFor    int
-		Log         []LogEntry
-	}{rf.currentTerm, rf.votedFor, rf.log}
+		CurrentTerm       int
+		VotedFor          int
+		Log               []LogEntry
+		LastIncludedIndex int
+		LastIncludedTerm  int
+		KvStore           map[string]string
+	}{rf.currentTerm, rf.votedFor, rf.log, rf.lastIncludedIndex, rf.lastIncludedTerm, rf.kvStore}
 
 	file, _ := os.Create(fmt.Sprintf("node_%d.state", rf.id))
 	json.NewEncoder(file).Encode(data)
@@ -101,14 +113,20 @@ func (rf *Raft) readPersist() {
 	defer file.Close()
 
 	var data struct {
-		CurrentTerm int
-		VotedFor    int
-		Log         []LogEntry
+		CurrentTerm       int
+		VotedFor          int
+		Log               []LogEntry
+		LastIncludedIndex int
+		LastIncludedTerm  int
+		KvStore           map[string]string
 	}
 	json.NewDecoder(file).Decode(&data)
 	rf.currentTerm = data.CurrentTerm
 	rf.votedFor = data.VotedFor
 	rf.log = data.Log
+	rf.lastIncludedIndex = data.LastIncludedIndex
+	rf.lastIncludedTerm = data.LastIncludedTerm
+	rf.kvStore = data.KvStore
 }
 
 func (rf *Raft) runStateMachine() {
@@ -118,7 +136,8 @@ func (rf *Raft) runStateMachine() {
 		rf.mu.Lock()
 		for rf.commitIndex > rf.lastApplied {
 			rf.lastApplied++
-			entry := rf.log[rf.lastApplied]
+			arrayIndex := rf.lastApplied - rf.lastIncludedIndex
+			entry := rf.log[arrayIndex]
 
 			cmdStr := strings.ReplaceAll(entry.Command, "=", " ")
 			parts := strings.Fields(cmdStr)
@@ -132,6 +151,14 @@ func (rf *Raft) runStateMachine() {
 				} else {
 					fmt.Printf("\n[WARNING] State Machine ignored invalid command: '%s'\n", entry.Command)
 				}
+			}
+
+			shouldSnapshot := len(rf.log) > 10
+			snapIndex := rf.lastApplied
+			rf.mu.Unlock()
+
+			if shouldSnapshot {
+				rf.TakeSnapshot(snapIndex)
 			}
 		}
 		rf.mu.Unlock()
@@ -154,7 +181,7 @@ func (rf *Raft) SubmitCommand(command string) {
 	rf.log = append(rf.log, entry)
 	rf.persist()
 
-	newIndex := len(rf.log) - 1
+	newIndex := rf.lastIncludedIndex + len(rf.log) - 1
 	fmt.Printf("\n[CLIENT] Received Command: '%s'. Appended to Leader's Log at Index %d\n", command, newIndex)
 }
 
@@ -180,22 +207,29 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 
 	reply.Term = rf.currentTerm
 
-	if args.PrevLogIndex >= len(rf.log) {
+	if args.PrevLogIndex < rf.lastIncludedIndex {
 		reply.Success = false
 		return nil
 	}
 
-	if rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+	prevArrayIndex := args.PrevLogIndex - rf.lastIncludedIndex
+
+	if prevArrayIndex >= len(rf.log) {
 		reply.Success = false
 		return nil
 	}
 
-	rf.log = rf.log[:args.PrevLogIndex+1]
+	if rf.log[prevArrayIndex].Term != args.PrevLogTerm {
+		reply.Success = false
+		return nil
+	}
+
+	rf.log = rf.log[:prevArrayIndex+1]
 	rf.log = append(rf.log, args.Entries...)
 	rf.persist()
 
 	if args.LeaderCommit > rf.commitIndex {
-		lastNewIndex := len(rf.log) - 1
+		lastNewIndex := rf.lastIncludedIndex + len(rf.log) - 1
 
 		if args.LeaderCommit < lastNewIndex {
 			rf.commitIndex = args.LeaderCommit
@@ -228,8 +262,8 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) erro
 		rf.persist()
 	}
 
-	lastLogIndex := len(rf.log) - 1
-	lastLogTerm := rf.log[lastLogIndex].Term
+	lastLogIndex := rf.lastIncludedIndex + len(rf.log) - 1
+	lastLogTerm := rf.log[len(rf.log)-1].Term
 
 	candidateUpToDate := args.LastLogTerm > lastLogTerm ||
 		(args.LastLogTerm == lastLogTerm && args.LastLogIndex >= lastLogIndex)
@@ -257,8 +291,8 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) erro
 func (rf *Raft) startElection() {
 	rf.mu.Lock()
 	rf.state = Candidate
-	lastIndex := len(rf.log) - 1
-	lastTerm := rf.log[lastIndex].Term
+	lastIndex := rf.lastIncludedIndex + len(rf.log) - 1
+	lastTerm := rf.log[len(rf.log)-1].Term
 	rf.currentTerm++
 	rf.votedFor = rf.id
 	savedTerm := rf.currentTerm
@@ -269,7 +303,7 @@ func (rf *Raft) startElection() {
 	fmt.Printf("\n[TIMEOUT] Starting election for Term %d\n", savedTerm)
 
 	args := RequestVoteArgs{Term: savedTerm, LastLogTerm: lastTerm, LastLogIndex: lastIndex, CandidateID: rf.id}
-	var votes int64 = 1
+	votes := 1
 
 	for _, peer := range rf.peers {
 		go func(p string) {
@@ -293,13 +327,12 @@ func (rf *Raft) startElection() {
 			}
 
 			if reply.VoteGranted {
-				atomic.AddInt64(&votes, 1)
-				if atomic.LoadInt64(&votes) > int64(len(rf.peers)+1)/2 {
+				votes++
+				if votes > (len(rf.peers)+1)/2 {
 					fmt.Printf(">>> *** WON ELECTION! Node %d is now LEADER for Term %d *** <<<\n", rf.id, rf.currentTerm)
 					rf.state = Leader
-					lastLogIndex := len(rf.log) - 1
 					for _, p := range rf.peers {
-						rf.nextIndex[p] = lastLogIndex + 1
+						rf.nextIndex[p] = rf.lastIncludedIndex + len(rf.log)
 						rf.matchIndex[p] = 0
 					}
 				}
@@ -354,15 +387,52 @@ func (rf *Raft) runHeartbeat() {
 				}
 
 				nextIdx := rf.nextIndex[p]
-				if nextIdx <= 0 {
-					nextIdx = 1
+
+				if nextIdx <= rf.lastIncludedIndex {
+					args := InstallSnapshotArgs{
+						Term:              rf.currentTerm,
+						LeaderID:          rf.id,
+						LastIncludedIndex: rf.lastIncludedIndex,
+						LastIncludedTerm:  rf.lastIncludedTerm,
+						Data:              rf.kvStore,
+					}
+					rf.mu.RUnlock()
+
+					client, err := rpc.Dial("tcp", "localhost:"+p)
+					if err != nil {
+						return
+					}
+					defer client.Close()
+
+					var reply InstallSnapshotReply
+					client.Call("Raft.InstallSnapshot", &args, &reply)
+
+					rf.mu.Lock()
+					defer rf.mu.Unlock()
+
+					if rf.state != Leader || rf.currentTerm != args.Term {
+						return
+					}
+					if reply.Term > rf.currentTerm {
+						rf.currentTerm = reply.Term
+						rf.state = Follower
+						rf.votedFor = -1
+						rf.persist()
+						return
+					}
+
+					rf.matchIndex[p] = args.LastIncludedIndex
+					rf.nextIndex[p] = args.LastIncludedIndex + 1
+					return
 				}
 
 				prevLogIndex := nextIdx - 1
-				prevLogTerm := rf.log[prevLogIndex].Term
+				prevArrayIndex := prevLogIndex - rf.lastIncludedIndex
+				prevLogTerm := rf.log[prevArrayIndex].Term
 
-				entries := make([]LogEntry, len(rf.log)-nextIdx)
-				copy(entries, rf.log[nextIdx:])
+				arrayOffset := nextIdx - rf.lastIncludedIndex
+				entries := make([]LogEntry, len(rf.log)-arrayOffset)
+				copy(entries, rf.log[arrayOffset:])
 
 				args := AppendEntriesArgs{
 					Term:         rf.currentTerm,
@@ -395,7 +465,7 @@ func (rf *Raft) runHeartbeat() {
 					rf.nextIndex[p] = rf.matchIndex[p] + 1
 
 					matchIndices := make([]int, 0, len(rf.peers)+1)
-					matchIndices = append(matchIndices, len(rf.log)-1)
+					matchIndices = append(matchIndices, rf.lastIncludedIndex+len(rf.log)-1)
 
 					for _, peerID := range rf.peers {
 						matchIndices = append(matchIndices, rf.matchIndex[peerID])
@@ -405,7 +475,7 @@ func (rf *Raft) runHeartbeat() {
 
 					majorityIndex := matchIndices[len(matchIndices)/2]
 
-					if majorityIndex > rf.commitIndex && rf.log[majorityIndex].Term == rf.currentTerm {
+					if majorityIndex > rf.commitIndex && rf.log[majorityIndex-rf.lastIncludedIndex].Term == rf.currentTerm {
 						rf.commitIndex = majorityIndex
 						fmt.Printf("\n[LEADER COMMIT] Majority reached! Advancing CommitIndex to %d\n", rf.commitIndex)
 					}
@@ -425,7 +495,7 @@ func (rf *Raft) runHeartbeat() {
 
 func main() {
 	if len(os.Args) < 3 {
-		fmt.Println("Usage: go run main.go [myPort] [peerPort1] [peerPort2]")
+		fmt.Println("Usage: go run main.go types.go [myPort] [peerPort1] [peerPort2]")
 		return
 	}
 
@@ -455,14 +525,15 @@ func main() {
 
 	fmt.Printf("Node %d booting on port %s. Peers: %v\n", myID, myPort, peers)
 
+	rf.readPersist()
+	rf.lastApplied = rf.lastIncludedIndex
+
 	go func() {
 		for {
 			conn, _ := listener.Accept()
 			go rpc.ServeConn(conn)
 		}
 	}()
-
-	rf.readPersist()
 
 	go rf.runElectionTimer()
 	go rf.runHeartbeat()
