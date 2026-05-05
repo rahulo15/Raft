@@ -152,16 +152,15 @@ func (rf *Raft) runStateMachine() {
 					fmt.Printf("\n[WARNING] State Machine ignored invalid command: '%s'\n", entry.Command)
 				}
 			}
-
-			shouldSnapshot := len(rf.log) > 10
-			snapIndex := rf.lastApplied
-			rf.mu.Unlock()
-
-			if shouldSnapshot {
-				rf.TakeSnapshot(snapIndex)
-			}
 		}
+
+		shouldSnapshot := len(rf.log) > 10
+		snapIndex := rf.lastApplied
 		rf.mu.Unlock()
+
+		if shouldSnapshot {
+			rf.TakeSnapshot(snapIndex)
+		}
 	}
 }
 
