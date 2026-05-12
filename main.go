@@ -35,13 +35,20 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 		return nil
 	}
 
+	fmt.Printf("\n[OFFSET MATH] --- INSTALL SNAPSHOT START ---\n")
+	fmt.Printf("[OFFSET MATH] Leader sent Snapshot up to Raft Index %d (Term %d)\n", args.LastIncludedIndex, args.LastIncludedTerm)
+
 	arrayIndex := args.LastIncludedIndex - rf.lastIncludedIndex
+	fmt.Printf("[OFFSET MATH] Overlap Check: Leader Index %d - My Offset %d = Physical Index %d\n", args.LastIncludedIndex, rf.lastIncludedIndex, arrayIndex)
+
 	var newLog []LogEntry
 
 	if arrayIndex > 0 && arrayIndex < len(rf.log) && rf.log[arrayIndex].Term == args.LastIncludedTerm {
+		fmt.Printf("[OFFSET MATH] Overlap Found! Keeping trailing logs starting from Physical Index %d\n", arrayIndex+1)
 		newLog = []LogEntry{{Term: args.LastIncludedTerm, Command: "SNAPSHOT_DUMMY"}}
 		newLog = append(newLog, rf.log[arrayIndex+1:]...)
 	} else {
+		fmt.Printf("[OFFSET MATH] No valid overlap. Trashing entire physical array.\n")
 		newLog = []LogEntry{{Term: args.LastIncludedTerm, Command: "SNAPSHOT_DUMMY"}}
 	}
 
@@ -63,7 +70,8 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 
 	rf.persist()
 
-	fmt.Printf("\n[SNAPSHOT INSTALL] Node %d installed Leader's Snapshot up to Index %d!\n", rf.id, rf.lastIncludedIndex)
+	fmt.Printf("[SNAPSHOT INSTALL] Node %d installed Leader's Snapshot up to Index %d! Database overwritten.\n", rf.id, rf.lastIncludedIndex)
+	fmt.Printf("[OFFSET MATH] --- INSTALL SNAPSHOT END ---\n\n")
 	return nil
 }
 
@@ -75,10 +83,16 @@ func (rf *Raft) TakeSnapshot(snapshotIndex int) {
 		return
 	}
 
+	fmt.Printf("\n[OFFSET MATH] --- TAKE SNAPSHOT START ---\n")
+	fmt.Printf("[OFFSET MATH] Compacting up to Raft Index %d. Current Offset is %d\n", snapshotIndex, rf.lastIncludedIndex)
+
 	arrayIndex := snapshotIndex - rf.lastIncludedIndex
+	fmt.Printf("[OFFSET MATH] Physical array split point: %d - %d = Index %d\n", snapshotIndex, rf.lastIncludedIndex, arrayIndex)
 
 	rf.lastIncludedTerm = rf.log[arrayIndex].Term
 	rf.lastIncludedIndex = snapshotIndex
+
+	fmt.Printf("[OFFSET MATH] Extracted Term %d from Physical Index %d to save in Dummy\n", rf.lastIncludedTerm, arrayIndex)
 
 	newLog := []LogEntry{{Term: rf.lastIncludedTerm, Command: "SNAPSHOT_DUMMY"}}
 	newLog = append(newLog, rf.log[arrayIndex+1:]...)
@@ -86,7 +100,8 @@ func (rf *Raft) TakeSnapshot(snapshotIndex int) {
 
 	rf.persist()
 
-	fmt.Printf("\n[SNAPSHOT] Log compacted up to Index %d. Physical array shrank to %d items!\n", snapshotIndex, len(rf.log))
+	fmt.Printf("[SNAPSHOT] Log compacted up to Index %d. Physical array shrank to %d items!\n", snapshotIndex, len(rf.log))
+	fmt.Printf("[OFFSET MATH] --- TAKE SNAPSHOT END ---\n\n")
 }
 
 func (rf *Raft) persist() {
@@ -108,6 +123,7 @@ func (rf *Raft) persist() {
 func (rf *Raft) readPersist() {
 	file, err := os.Open(fmt.Sprintf("node_%d.state", rf.id))
 	if err != nil {
+		fmt.Printf("[BOOT] Node %d booting with empty state (No save file found).\n", rf.id)
 		return
 	}
 	defer file.Close()
@@ -127,6 +143,9 @@ func (rf *Raft) readPersist() {
 	rf.lastIncludedIndex = data.LastIncludedIndex
 	rf.lastIncludedTerm = data.LastIncludedTerm
 	rf.kvStore = data.KvStore
+
+	fmt.Printf("[BOOT] Node %d restored from disk -> Term: %d | VotedFor: %d | Log Array Length: %d | Ghost Index: %d\n",
+		rf.id, rf.currentTerm, rf.votedFor, len(rf.log), rf.lastIncludedIndex)
 }
 
 func (rf *Raft) runStateMachine() {
@@ -147,9 +166,9 @@ func (rf *Raft) runStateMachine() {
 					key := parts[1]
 					val := parts[2]
 					rf.kvStore[key] = val
-					fmt.Printf("\n[DATABASE] Node %d officially applied %s -> %s to State Machine!\n", rf.id, key, val)
+					fmt.Printf("[DATABASE] Node %d applied (Index %d): %s -> %s\n", rf.id, rf.lastApplied, key, val)
 				} else {
-					fmt.Printf("\n[WARNING] State Machine ignored invalid command: '%s'\n", entry.Command)
+					fmt.Printf("[WARNING] State Machine ignored invalid command: '%s'\n", entry.Command)
 				}
 			}
 		}
@@ -213,14 +232,25 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 
 	prevArrayIndex := args.PrevLogIndex - rf.lastIncludedIndex
 
+	if len(args.Entries) > 0 {
+		fmt.Printf("[OFFSET MATH] Follower validating PrevLogIndex %d -> Translates to Physical Index %d\n", args.PrevLogIndex, prevArrayIndex)
+	}
+
 	if prevArrayIndex >= len(rf.log) {
+		fmt.Printf("[REJECT] Node %d rejected Leader %d: Missing history at Index %d\n", rf.id, args.LeaderID, args.PrevLogIndex)
 		reply.Success = false
 		return nil
 	}
 
 	if rf.log[prevArrayIndex].Term != args.PrevLogTerm {
+		fmt.Printf("[REJECT] Node %d rejected Leader %d: Term mismatch at Index %d (Expected %d, Have %d)\n",
+			rf.id, args.LeaderID, args.PrevLogIndex, args.PrevLogTerm, rf.log[prevArrayIndex].Term)
 		reply.Success = false
 		return nil
+	}
+
+	if len(args.Entries) > 0 {
+		fmt.Printf("[SYNC] Node %d successfully appending %d new entries from Leader %d\n", rf.id, len(args.Entries), args.LeaderID)
 	}
 
 	rf.log = rf.log[:prevArrayIndex+1]
@@ -268,6 +298,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) erro
 		(args.LastLogTerm == lastLogTerm && args.LastLogIndex >= lastLogIndex)
 
 	if !candidateUpToDate {
+		fmt.Printf("[VOTE] Rejected Node %d for Term %d (Candidate's log is out of date)\n", args.CandidateID, args.Term)
 		reply.VoteGranted = false
 		return nil
 	}
@@ -388,6 +419,8 @@ func (rf *Raft) runHeartbeat() {
 				nextIdx := rf.nextIndex[p]
 
 				if nextIdx <= rf.lastIncludedIndex {
+					fmt.Printf("[NETWORK] Leader %d sending Snapshot (Index %d) to lagging Node %s\n", rf.id, rf.lastIncludedIndex, p)
+
 					args := InstallSnapshotArgs{
 						Term:              rf.currentTerm,
 						LeaderID:          rf.id,
@@ -432,6 +465,10 @@ func (rf *Raft) runHeartbeat() {
 				arrayOffset := nextIdx - rf.lastIncludedIndex
 				entries := make([]LogEntry, len(rf.log)-arrayOffset)
 				copy(entries, rf.log[arrayOffset:])
+
+				// if len(entries) > 0 {
+				// 	fmt.Printf("[NETWORK] Leader %d sending %d new entries to Node %s (NextIndex: %d)\n", rf.id, len(entries), p, nextIdx)
+				// }
 
 				args := AppendEntriesArgs{
 					Term:         rf.currentTerm,
@@ -522,7 +559,7 @@ func main() {
 		log.Fatal("listen error: ", err)
 	}
 
-	fmt.Printf("Node %d booting on port %s. Peers: %v\n", myID, myPort, peers)
+	fmt.Printf("=== Node %d Booting on port %s | Peers: %v ===\n", myID, myPort, peers)
 
 	rf.readPersist()
 	rf.lastApplied = rf.lastIncludedIndex
@@ -545,9 +582,10 @@ func main() {
 		switch text {
 		case "LOG":
 			rf.mu.RLock()
-			fmt.Printf("\n--- NODE %d LOG ---\n", rf.id)
+			fmt.Printf("\n--- NODE %d LOG (Physical Length: %d, Offset: %d) ---\n", rf.id, len(rf.log), rf.lastIncludedIndex)
 			for i, entry := range rf.log {
-				fmt.Printf("Index %d: Term %d | Command: %s\n", i, entry.Term, entry.Command)
+				actualRaftIndex := i + rf.lastIncludedIndex
+				fmt.Printf("Go Index %d -> Raft Index %d: Term %d | Command: %s\n", i, actualRaftIndex, entry.Term, entry.Command)
 			}
 			fmt.Printf("-------------------\n\n")
 			rf.mu.RUnlock()
