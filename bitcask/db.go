@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log/slog"
 	"os"
 	"sync"
 )
@@ -20,17 +21,20 @@ type DB struct {
 	file   *os.File
 	keyDir map[string]int64
 	offset int64
+	logger *slog.Logger
 }
 
-func Open(path string) (*DB, error) {
+func Open(path string, dbLogger *slog.Logger) (*DB, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0666)
 	if err != nil {
+		fmt.Printf("Error: opening file: %s", err)
 		return nil, err
 	}
 
 	db := &DB{
 		file:   file,
 		keyDir: make(map[string]int64),
+		logger: dbLogger,
 	}
 
 	err = db.rebuildKeyDir()
@@ -47,6 +51,7 @@ func (db *DB) Put(key, value string) error {
 
 	n, err := db.file.Write(data)
 	if err != nil {
+		db.logger.Error("Error: PUT", "error", err)
 		return err
 	}
 
@@ -65,10 +70,15 @@ func (db *DB) rebuildKeyDir() error {
 	for {
 		header := make([]byte, HeaderSize)
 		_, err := db.file.ReadAt(header, currentOffset)
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
+		if err == io.EOF {
+			break
+		}
+		if err == io.ErrUnexpectedEOF {
+			db.logger.Warn("Torn write detected in header. Truncating.", "offset", currentOffset)
 			break
 		}
 		if err != nil {
+			db.logger.Error("rebuild: read error at offset", "currentOffset", currentOffset, "error", err)
 			return fmt.Errorf("rebuild: read error at offset %d: %w", currentOffset, err)
 		}
 
@@ -78,10 +88,15 @@ func (db *DB) rebuildKeyDir() error {
 
 		entryBuf := make([]byte, totalSize)
 		_, err = db.file.ReadAt(entryBuf, currentOffset)
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
+		if err == io.EOF {
+			break
+		}
+		if err == io.ErrUnexpectedEOF {
+			db.logger.Warn("Torn write detected in payload. Truncating.", "offset", currentOffset)
 			break
 		}
 		if err != nil {
+			db.logger.Error("rebuild: read payload error at offset", "currentOffset", currentOffset, "error", err)
 			return fmt.Errorf("rebuild: read payload error at offset %d: %w", currentOffset, err)
 		}
 
@@ -89,7 +104,10 @@ func (db *DB) rebuildKeyDir() error {
 		actualCRC := crc32.ChecksumIEEE(entryBuf[4:])
 
 		if savedCRC != actualCRC {
-			fmt.Printf("[WARNING] Data corruption detected at offset %d. Truncating file to preserve safe state.\n", currentOffset)
+			db.logger.Warn("Data corruption detected. Truncating file to preserve safe state.",
+				"offset", currentOffset,
+				"expected_crc", savedCRC,
+				"actual_crc", actualCRC)
 			break
 		}
 
@@ -109,11 +127,13 @@ func (db *DB) rebuildKeyDir() error {
 
 	err := os.Truncate(db.file.Name(), currentOffset)
 	if err != nil {
+		db.logger.Error("failed to truncate partial write", "error", err)
 		return fmt.Errorf("failed to truncate partial write: %w", err)
 	}
 
 	db.file, err = os.OpenFile(db.file.Name(), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0666)
 	if err != nil {
+		db.logger.Error("failed to reopen file after truncate", "error", err)
 		return fmt.Errorf("failed to reopen file after truncate: %w", err)
 	}
 
@@ -132,13 +152,14 @@ func (db *DB) Merge() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	fmt.Println("\n[COMPACTION] Starting merge process...")
+	db.logger.Info("Starting merge process (Compaction)")
 
 	mergePath := db.file.Name() + ".merge"
 	mergeFile, err := os.OpenFile(mergePath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0666)
 	if err != nil {
 		mergeFile.Close()
 		os.Remove(mergePath)
+		db.logger.Error("merge: write failed", "error", err)
 		return fmt.Errorf("merge: write failed: %w", err)
 	}
 
@@ -180,7 +201,7 @@ func (db *DB) Merge() error {
 	db.keyDir = newKeyDir
 	db.offset = currentOffset
 
-	fmt.Printf("[COMPACTION] Complete! Saved %d bytes of garbage disk space.\n\n", garbageSaved)
+	db.logger.Info("Compaction complete", "garbage_saved_bytes", garbageSaved)
 	return nil
 }
 
@@ -192,6 +213,7 @@ func (db *DB) getNoLock(key string) (string, error) {
 
 	header := make([]byte, HeaderSize)
 	if _, err := db.file.ReadAt(header, offset); err != nil {
+		db.logger.Error("Error: getNoLock 1", "error", err)
 		return "", err
 	}
 	savedCRC := binary.LittleEndian.Uint32(header[0:4])
@@ -201,10 +223,12 @@ func (db *DB) getNoLock(key string) (string, error) {
 	totalSize := int64(HeaderSize) + int64(keySize) + int64(valSize)
 	entryBuf := make([]byte, totalSize)
 	if _, err := db.file.ReadAt(entryBuf, offset); err != nil {
+		db.logger.Error("Error: getNoLock 2", "error", err)
 		return "", err
 	}
 
 	if savedCRC != crc32.ChecksumIEEE(entryBuf[4:]) {
+		db.logger.Error("Error: getNoLock Checksum Corrupted", "error", ErrDataCorrupted)
 		return "", ErrDataCorrupted
 	}
 
@@ -235,6 +259,7 @@ func (db *DB) Delete(key string) error {
 	defer db.mu.Unlock()
 
 	if _, exists := db.keyDir[key]; !exists {
+		db.logger.Error("Error: Delete 1", "error", ErrKeyNotFound)
 		return ErrKeyNotFound
 	}
 
@@ -243,6 +268,7 @@ func (db *DB) Delete(key string) error {
 
 	n, err := db.file.Write(data)
 	if err != nil {
+		db.logger.Error("Error: Delete 2", "error", err)
 		return err
 	}
 	db.file.Sync()
@@ -251,4 +277,13 @@ func (db *DB) Delete(key string) error {
 
 	db.offset += int64(n)
 	return nil
+}
+
+func (db *DB) Stats() map[string]any {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return map[string]any{
+		"keys":        len(db.keyDir),
+		"file_offset": db.offset,
+	}
 }

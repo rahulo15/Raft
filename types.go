@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log/slog"
 	"raft-sim/bitcask"
 	"sync"
 	"time"
@@ -71,6 +72,8 @@ type Raft struct {
 
 	lastIncludedIndex int
 	lastIncludedTerm  int
+
+	logger *slog.Logger
 }
 
 type InstallSnapshotArgs struct {
