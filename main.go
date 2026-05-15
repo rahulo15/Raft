@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/rpc"
 	"os"
+	"raft-sim/bitcask"
 	"sort"
 	"strings"
 	"time"
@@ -56,9 +57,8 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	rf.lastIncludedIndex = args.LastIncludedIndex
 	rf.lastIncludedTerm = args.LastIncludedTerm
 
-	rf.kvStore = make(map[string]string)
 	for k, v := range args.Data {
-		rf.kvStore[k] = v
+		rf.db.Put(k, v)
 	}
 
 	if rf.commitIndex < rf.lastIncludedIndex {
@@ -111,8 +111,7 @@ func (rf *Raft) persist() {
 		Log               []LogEntry
 		LastIncludedIndex int
 		LastIncludedTerm  int
-		KvStore           map[string]string
-	}{rf.currentTerm, rf.votedFor, rf.log, rf.lastIncludedIndex, rf.lastIncludedTerm, rf.kvStore}
+	}{rf.currentTerm, rf.votedFor, rf.log, rf.lastIncludedIndex, rf.lastIncludedTerm}
 
 	file, _ := os.Create(fmt.Sprintf("node_%d.state", rf.id))
 	json.NewEncoder(file).Encode(data)
@@ -134,7 +133,6 @@ func (rf *Raft) readPersist() {
 		Log               []LogEntry
 		LastIncludedIndex int
 		LastIncludedTerm  int
-		KvStore           map[string]string
 	}
 	json.NewDecoder(file).Decode(&data)
 	rf.currentTerm = data.CurrentTerm
@@ -142,7 +140,6 @@ func (rf *Raft) readPersist() {
 	rf.log = data.Log
 	rf.lastIncludedIndex = data.LastIncludedIndex
 	rf.lastIncludedTerm = data.LastIncludedTerm
-	rf.kvStore = data.KvStore
 
 	fmt.Printf("[BOOT] Node %d restored from disk -> Term: %d | VotedFor: %d | Log Array Length: %d | Ghost Index: %d\n",
 		rf.id, rf.currentTerm, rf.votedFor, len(rf.log), rf.lastIncludedIndex)
@@ -165,7 +162,7 @@ func (rf *Raft) runStateMachine() {
 				if len(parts) == 3 && strings.ToUpper(parts[0]) == "SET" {
 					key := parts[1]
 					val := parts[2]
-					rf.kvStore[key] = val
+					rf.db.Put(key, val)
 					fmt.Printf("[DATABASE] Node %d applied (Index %d): %s -> %s\n", rf.id, rf.lastApplied, key, val)
 				} else {
 					fmt.Printf("[WARNING] State Machine ignored invalid command: '%s'\n", entry.Command)
@@ -426,7 +423,7 @@ func (rf *Raft) runHeartbeat() {
 						LeaderID:          rf.id,
 						LastIncludedIndex: rf.lastIncludedIndex,
 						LastIncludedTerm:  rf.lastIncludedTerm,
-						Data:              rf.kvStore,
+						Data:              rf.db.GetAll(),
 					}
 					rf.mu.RUnlock()
 
@@ -541,6 +538,12 @@ func main() {
 	var myID int
 	fmt.Sscanf(myPort, "%d", &myID)
 
+	dbPath := fmt.Sprintf("node_%d.bitcask", myID)
+	storageEngine, err := bitcask.Open(dbPath)
+	if err != nil {
+		log.Fatal("listen error: ", err)
+	}
+
 	rf := &Raft{
 		id:            myID,
 		peers:         peers,
@@ -548,7 +551,7 @@ func main() {
 		votedFor:      -1,
 		lastHeartbeat: time.Now(),
 		log:           []LogEntry{{Term: 0, Command: "DUMMY"}},
-		kvStore:       make(map[string]string),
+		db:            storageEngine,
 		nextIndex:     make(map[string]int),
 		matchIndex:    make(map[string]int),
 	}
@@ -590,13 +593,14 @@ func main() {
 			fmt.Printf("-------------------\n\n")
 			rf.mu.RUnlock()
 		case "DB":
-			rf.mu.RLock()
-			fmt.Printf("\n--- NODE %d DATABASE ---\n", rf.id)
-			for k, v := range rf.kvStore {
+			fmt.Printf("\n--- NODE %d BITCASK DATABASE ---\n", rf.id)
+			data := rf.db.GetAll()
+			for k, v := range data {
 				fmt.Printf("Key: %s | Value: %s\n", k, v)
 			}
-			fmt.Printf("------------------------\n\n")
-			rf.mu.RUnlock()
+			info, _ := os.Stat(fmt.Sprintf("node_%d.bitcask", rf.id))
+			fmt.Printf("\nDisk Usage: %d bytes\n", info.Size())
+			fmt.Printf("--------------------------------\n\n")
 		default:
 			rf.SubmitCommand(text)
 		}

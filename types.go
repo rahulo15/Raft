@@ -1,6 +1,7 @@
 package main
 
 import (
+	"raft-sim/bitcask"
 	"sync"
 	"time"
 )
@@ -63,7 +64,7 @@ type Raft struct {
 	commitIndex int
 	lastApplied int
 
-	kvStore map[string]string
+	db *bitcask.DB
 
 	nextIndex  map[string]int
 	matchIndex map[string]int
