@@ -1,10 +1,10 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 	"raft-sim/bitcask"
 	"sync"
-	"time"
 )
 
 type State int
@@ -59,8 +59,7 @@ type Raft struct {
 	votedFor    int
 	log         []LogEntry
 
-	state         State
-	lastHeartbeat time.Time
+	state State
 
 	commitIndex int
 	lastApplied int
@@ -74,6 +73,11 @@ type Raft struct {
 	lastIncludedTerm  int
 
 	logger *slog.Logger
+
+	heartbeatCh chan struct{}
+	applyCh     chan struct{}
+
+	cancel context.CancelFunc
 }
 
 type InstallSnapshotArgs struct {

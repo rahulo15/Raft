@@ -27,7 +27,7 @@ type DB struct {
 func Open(path string, dbLogger *slog.Logger) (*DB, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0666)
 	if err != nil {
-		fmt.Printf("Error: opening file: %s", err)
+		dbLogger.Error("Error: opening file", "error", err)
 		return nil, err
 	}
 

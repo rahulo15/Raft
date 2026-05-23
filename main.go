@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -15,6 +16,7 @@ import (
 	"raft-sim/bitcask"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,6 +31,19 @@ func initLogger() *slog.Logger {
 	return logger
 }
 
+func (rf *Raft) ShutdownRemote(args *struct{}, reply *struct{}) error {
+	rf.logger.Warn("Received cluster shutdown signal. Terminating...")
+
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		rf.cancel()
+		rf.db.Close()
+		os.Exit(0)
+	}()
+
+	return nil
+}
+
 func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapshotReply) error {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
@@ -38,7 +53,10 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 		return nil
 	}
 
-	rf.lastHeartbeat = time.Now()
+	select {
+	case rf.heartbeatCh <- struct{}{}:
+	default:
+	}
 	if args.Term > rf.currentTerm || rf.state == Candidate {
 		rf.currentTerm = args.Term
 		rf.state = Follower
@@ -137,7 +155,11 @@ func (rf *Raft) persist() {
 		LastIncludedTerm  int
 	}{rf.currentTerm, rf.votedFor, rf.log, rf.lastIncludedIndex, rf.lastIncludedTerm}
 
-	file, _ := os.Create(fmt.Sprintf("node_%d.state", rf.id))
+	file, err := os.Create(fmt.Sprintf("node_%d.state", rf.id))
+	if err != nil {
+		rf.logger.Error("CRITICAL: failed to persist state", "error", err)
+		return
+	}
 	json.NewEncoder(file).Encode(data)
 	file.Sync()
 	file.Close()
@@ -165,6 +187,10 @@ func (rf *Raft) readPersist() {
 	rf.lastIncludedIndex = data.LastIncludedIndex
 	rf.lastIncludedTerm = data.LastIncludedTerm
 
+	if len(rf.log) == 0 {
+		rf.log = []LogEntry{{Term: rf.lastIncludedTerm, Command: "SNAPSHOT_DUMMY"}}
+	}
+
 	rf.logger.Info("Restored state from disk",
 		"term", rf.currentTerm,
 		"voted_for", rf.votedFor,
@@ -172,40 +198,49 @@ func (rf *Raft) readPersist() {
 		"ghost_index", rf.lastIncludedIndex)
 }
 
-func (rf *Raft) runStateMachine() {
+func (rf *Raft) runStateMachine(ctx context.Context, wg *sync.WaitGroup) {
+	defer wg.Done()
 	for {
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			rf.logger.Info("Shutting down state machine goroutine")
+			return
 
-		rf.mu.Lock()
-		for rf.commitIndex > rf.lastApplied {
-			rf.lastApplied++
-			arrayIndex := rf.lastApplied - rf.lastIncludedIndex
-			entry := rf.log[arrayIndex]
+		case <-rf.applyCh:
+			// We received a signal that commitIndex might have advanced!
+			rf.mu.Lock()
 
-			cmdStr := strings.ReplaceAll(entry.Command, "=", " ")
-			parts := strings.Fields(cmdStr)
+			for rf.commitIndex > rf.lastApplied {
+				rf.lastApplied++
+				arrayIndex := rf.lastApplied - rf.lastIncludedIndex
+				entry := rf.log[arrayIndex]
 
-			if len(parts) > 0 {
-				if len(parts) == 3 && strings.ToUpper(parts[0]) == "SET" {
-					key := parts[1]
-					val := parts[2]
-					rf.db.Put(key, val)
-					rf.logger.Info("Database applied",
-						"index", rf.lastApplied,
-						"key", key,
-						"value", val)
-				} else {
-					rf.logger.Warn("State Machine ignored invalid command", "command", entry.Command)
+				cmdStr := strings.ReplaceAll(entry.Command, "=", " ")
+				parts := strings.Fields(cmdStr)
+
+				if len(parts) > 0 {
+					if len(parts) == 3 && strings.ToUpper(parts[0]) == "SET" {
+						key := parts[1]
+						val := parts[2]
+						rf.db.Put(key, val)
+						rf.db.Put("__raft_last_applied__", fmt.Sprintf("%d", rf.lastApplied))
+						rf.logger.Info("Database applied",
+							"index", rf.lastApplied,
+							"key", key,
+							"value", val)
+					} else {
+						rf.logger.Warn("State Machine ignored invalid command", "command", entry.Command)
+					}
 				}
 			}
-		}
 
-		shouldSnapshot := len(rf.log) > 10
-		snapIndex := rf.lastApplied
-		rf.mu.Unlock()
+			shouldSnapshot := len(rf.log) > 10
+			snapIndex := rf.lastApplied
+			rf.mu.Unlock()
 
-		if shouldSnapshot {
-			rf.TakeSnapshot(snapIndex)
+			if shouldSnapshot {
+				rf.TakeSnapshot(snapIndex)
+			}
 		}
 	}
 }
@@ -242,7 +277,10 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		return nil
 	}
 
-	rf.lastHeartbeat = time.Now()
+	select {
+	case rf.heartbeatCh <- struct{}{}:
+	default:
+	}
 
 	if args.Term > rf.currentTerm || rf.state == Candidate {
 		rf.logger.Info("Stepping down to FOLLOWER",
@@ -309,6 +347,11 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 			rf.commitIndex = lastNewIndex
 		}
 
+		select {
+		case rf.applyCh <- struct{}{}:
+		default:
+		}
+
 		rf.logger.Debug("Updated CommitIndex", "commit_index", rf.commitIndex)
 	}
 	reply.Success = true
@@ -358,7 +401,10 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) erro
 
 	if rf.votedFor == -1 || rf.votedFor == args.CandidateID {
 		rf.votedFor = args.CandidateID
-		rf.lastHeartbeat = time.Now()
+		select {
+		case rf.heartbeatCh <- struct{}{}:
+		default:
+		}
 		reply.VoteGranted = true
 		rf.persist()
 		rf.logger.Info("Granted Vote", "candidate_id", args.CandidateID, "term", args.Term)
@@ -372,7 +418,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) erro
 	return nil
 }
 
-func (rf *Raft) startElection() {
+func (rf *Raft) startElection(ctx context.Context, wg *sync.WaitGroup) {
 	rf.mu.Lock()
 	rf.state = Candidate
 	lastIndex := rf.lastIncludedIndex + len(rf.log) - 1
@@ -380,7 +426,6 @@ func (rf *Raft) startElection() {
 	rf.currentTerm++
 	rf.votedFor = rf.id
 	savedTerm := rf.currentTerm
-	rf.lastHeartbeat = time.Now()
 	rf.persist()
 	rf.mu.Unlock()
 
@@ -390,7 +435,9 @@ func (rf *Raft) startElection() {
 	votes := 1
 
 	for _, peer := range rf.peers {
+		wg.Add(1)
 		go func(p string) {
+			defer wg.Done()
 			client, err := rpc.Dial("tcp", "localhost:"+p)
 			if err != nil {
 				return
@@ -419,6 +466,8 @@ func (rf *Raft) startElection() {
 						rf.nextIndex[p] = rf.lastIncludedIndex + len(rf.log)
 						rf.matchIndex[p] = 0
 					}
+					wg.Add(1)
+					go rf.broadcastHeartbeats(ctx, wg)
 				}
 			} else if reply.Term > rf.currentTerm {
 				rf.logger.Info("Stepping down to FOLLOWER",
@@ -434,72 +483,115 @@ func (rf *Raft) startElection() {
 	}
 }
 
-func (rf *Raft) runElectionTimer() {
+func (rf *Raft) randomTimeout() time.Duration {
+	return time.Duration(300+rand.Intn(200)) * time.Millisecond
+}
+
+func (rf *Raft) runElectionTimer(ctx context.Context, wg *sync.WaitGroup) {
+	defer wg.Done()
+	timer := time.NewTimer(rf.randomTimeout())
+	defer timer.Stop()
+
 	for {
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return
 
-		rf.mu.RLock()
-		if rf.state == Leader {
+		case <-rf.heartbeatCh:
+			// SIGNAL 2: Heartbeat Received
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(rf.randomTimeout())
+
+		case <-timer.C:
+			// SIGNAL 3: Timeout Reached
+			rf.mu.RLock()
+			isLeader := rf.state == Leader
 			rf.mu.RUnlock()
-			continue
-		}
 
-		timeoutDuration := time.Duration(300+rand.Intn(200)) * time.Millisecond
-		timeElapsed := time.Since(rf.lastHeartbeat)
-		rf.mu.RUnlock()
+			if !isLeader {
+				rf.startElection(ctx, wg)
+			}
 
-		if timeElapsed > timeoutDuration {
-			rf.startElection()
+			timer.Reset(rf.randomTimeout())
 		}
 	}
 }
 
-func (rf *Raft) runHeartbeat() {
+func (rf *Raft) runHeartbeat(ctx context.Context, wg *sync.WaitGroup) {
+	defer wg.Done()
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+
 	for {
-		time.Sleep(150 * time.Millisecond)
-
-		rf.mu.RLock()
-		if rf.state != Leader {
-			rf.mu.RUnlock()
-			continue
+		select {
+		case <-ctx.Done():
+			rf.logger.Info("Shutting down heartbeat goroutine")
+			return
+		case <-ticker.C:
+			wg.Add(1)
+			rf.broadcastHeartbeats(ctx, wg)
 		}
-		rf.mu.RUnlock()
+	}
+}
 
-		for _, peer := range rf.peers {
-			go func(p string) {
-				rf.mu.RLock()
-				if rf.state != Leader {
-					rf.mu.RUnlock()
+func (rf *Raft) broadcastHeartbeats(ctx context.Context, wg *sync.WaitGroup) {
+	defer wg.Done()
+	rf.mu.RLock()
+	if rf.state != Leader {
+		rf.mu.RUnlock()
+		return
+	}
+	rf.mu.RUnlock()
+
+	for _, peer := range rf.peers {
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			rf.mu.RLock()
+			if rf.state != Leader {
+				rf.mu.RUnlock()
+				return
+			}
+
+			nextIdx := rf.nextIndex[p]
+
+			if nextIdx <= rf.lastIncludedIndex {
+				rf.logger.Info("Sending Snapshot", "target_peer", p, "snapshot_index", rf.lastIncludedIndex)
+
+				args := InstallSnapshotArgs{
+					Term:              rf.currentTerm,
+					LeaderID:          rf.id,
+					LastIncludedIndex: rf.lastIncludedIndex,
+					LastIncludedTerm:  rf.lastIncludedTerm,
+					Data:              rf.db.GetAll(),
+				}
+				rf.mu.RUnlock()
+
+				client, err := rpc.Dial("tcp", "localhost:"+p)
+				if err != nil {
 					return
 				}
+				defer client.Close()
 
-				nextIdx := rf.nextIndex[p]
+				var reply InstallSnapshotReply
+				call := client.Go("Raft.InstallSnapshot", &args, &reply, nil)
 
-				if nextIdx <= rf.lastIncludedIndex {
-					rf.logger.Info("Sending Snapshot", "target_peer", p, "snapshot_index", rf.lastIncludedIndex)
-
-					args := InstallSnapshotArgs{
-						Term:              rf.currentTerm,
-						LeaderID:          rf.id,
-						LastIncludedIndex: rf.lastIncludedIndex,
-						LastIncludedTerm:  rf.lastIncludedTerm,
-						Data:              rf.db.GetAll(),
-					}
-					rf.mu.RUnlock()
-
-					client, err := rpc.Dial("tcp", "localhost:"+p)
-					if err != nil {
-						return
-					}
-					defer client.Close()
-
-					var reply InstallSnapshotReply
-					client.Call("Raft.InstallSnapshot", &args, &reply)
-
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(500 * time.Millisecond):
+					rf.logger.Warn("InstallSnapshot RPC timeout", "peer", p)
+					return
+				case <-call.Done:
 					rf.mu.Lock()
 					defer rf.mu.Unlock()
 
-					if rf.state != Leader || rf.currentTerm != args.Term {
+					if call.Error != nil || rf.state != Leader || rf.currentTerm != args.Term {
 						return
 					}
 					if reply.Term > rf.currentTerm {
@@ -512,36 +604,52 @@ func (rf *Raft) runHeartbeat() {
 
 					rf.matchIndex[p] = args.LastIncludedIndex
 					rf.nextIndex[p] = args.LastIncludedIndex + 1
+					rf.logger.Info("Snapshot accepted by peer", "peer", p, "new_match_index", rf.matchIndex[p])
+					return
+				}
+			}
+
+			prevLogIndex := nextIdx - 1
+			prevArrayIndex := prevLogIndex - rf.lastIncludedIndex
+			prevLogTerm := rf.log[prevArrayIndex].Term
+
+			arrayOffset := nextIdx - rf.lastIncludedIndex
+			entries := make([]LogEntry, len(rf.log)-arrayOffset)
+			copy(entries, rf.log[arrayOffset:])
+
+			args := AppendEntriesArgs{
+				Term:         rf.currentTerm,
+				LeaderID:     rf.id,
+				PrevLogIndex: prevLogIndex,
+				PrevLogTerm:  prevLogTerm,
+				Entries:      entries,
+				LeaderCommit: rf.commitIndex,
+			}
+			rf.mu.RUnlock()
+
+			client, err := rpc.Dial("tcp", "localhost:"+p)
+			if err != nil {
+				return
+			}
+			defer client.Close()
+
+			var reply AppendEntriesReply
+			call := client.Go("Raft.AppendEntries", &args, &reply, nil)
+
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+				// The peer took too long to respond. Abandon to prevent goroutine leaks.
+				rf.logger.Debug("RPC timeout", "peer", p)
+				return
+			case <-call.Done:
+				// The RPC finished!
+				if call.Error != nil {
 					return
 				}
 
-				prevLogIndex := nextIdx - 1
-				prevArrayIndex := prevLogIndex - rf.lastIncludedIndex
-				prevLogTerm := rf.log[prevArrayIndex].Term
-
-				arrayOffset := nextIdx - rf.lastIncludedIndex
-				entries := make([]LogEntry, len(rf.log)-arrayOffset)
-				copy(entries, rf.log[arrayOffset:])
-
-				args := AppendEntriesArgs{
-					Term:         rf.currentTerm,
-					LeaderID:     rf.id,
-					PrevLogIndex: prevLogIndex,
-					PrevLogTerm:  prevLogTerm,
-					Entries:      entries,
-					LeaderCommit: rf.commitIndex,
-				}
-				rf.mu.RUnlock()
-
-				client, err := rpc.Dial("tcp", "localhost:"+p)
-				if err != nil {
-					return
-				}
-				defer client.Close()
-
-				var reply AppendEntriesReply
-				client.Call("Raft.AppendEntries", &args, &reply)
-
+				// Safely process the reply
 				rf.mu.Lock()
 				defer rf.mu.Unlock()
 
@@ -566,6 +674,12 @@ func (rf *Raft) runHeartbeat() {
 
 					if majorityIndex > rf.commitIndex && rf.log[majorityIndex-rf.lastIncludedIndex].Term == rf.currentTerm {
 						rf.commitIndex = majorityIndex
+
+						select {
+						case rf.applyCh <- struct{}{}:
+						default:
+						}
+
 						rf.logger.Info("Majority reached, advancing CommitIndex", "commit_index", rf.commitIndex)
 					}
 				} else if reply.Term > rf.currentTerm {
@@ -577,8 +691,8 @@ func (rf *Raft) runHeartbeat() {
 					rf.nextIndex[p]--
 					rf.logger.Debug("Backing up nextIndex", "peer", p, "new_next_index", rf.nextIndex[p])
 				}
-			}(peer)
-		}
+			}
+		}(peer)
 	}
 }
 
@@ -587,6 +701,8 @@ func main() {
 		fmt.Println("Usage: go run main.go types.go [myPort] [peerPort1] [peerPort2]")
 		return
 	}
+
+	var wg sync.WaitGroup
 
 	myPort := os.Args[1]
 	peers := os.Args[2:]
@@ -609,34 +725,59 @@ func main() {
 		log.Fatal("listen error: ", err)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	rf := &Raft{
-		id:            myID,
-		peers:         peers,
-		state:         Follower,
-		votedFor:      -1,
-		lastHeartbeat: time.Now(),
-		log:           []LogEntry{{Term: 0, Command: "DUMMY"}},
-		db:            storageEngine,
-		nextIndex:     make(map[string]int),
-		matchIndex:    make(map[string]int),
-		logger:        nodeLogger,
+		id:          myID,
+		peers:       peers,
+		state:       Follower,
+		votedFor:    -1,
+		log:         []LogEntry{{Term: 0, Command: "DUMMY"}},
+		db:          storageEngine,
+		nextIndex:   make(map[string]int),
+		matchIndex:  make(map[string]int),
+		logger:      nodeLogger,
+		cancel:      cancel,
+		heartbeatCh: make(chan struct{}, 1),
+		applyCh:     make(chan struct{}, 1),
 	}
 
 	rpc.Register(rf)
 	listener, err := net.Listen("tcp", ":"+myPort)
 	if err != nil {
-		log.Fatal("listen error: ", err)
+		rf.logger.Error("listen error:", "error", err)
 	}
 
 	rf.logger.Info("Node Booting", "port", myPort, "peers", peers)
 
 	rf.readPersist()
-	rf.lastApplied = rf.lastIncludedIndex
+	savedIndexStr, err := rf.db.Get("__raft_last_applied__")
+	if err == nil {
+		var dbLastApplied int
+		fmt.Sscanf(savedIndexStr, "%d", &dbLastApplied)
 
+		rf.lastApplied = dbLastApplied
+		rf.commitIndex = dbLastApplied
+		rf.logger.Info("Fast-forwarded Raft state to match Bitcask", "last_applied", rf.lastApplied)
+	} else {
+		rf.lastApplied = rf.lastIncludedIndex
+		rf.commitIndex = rf.lastIncludedIndex
+	}
+
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
-			conn, _ := listener.Accept()
-			go rpc.ServeConn(conn)
+			conn, err := listener.Accept()
+			if err != nil {
+				rf.logger.Info("RPC listener closed")
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rpc.ServeConn(conn)
+			}()
 		}
 	}()
 
@@ -646,9 +787,12 @@ func main() {
 		http.ListenAndServe(fmt.Sprintf(":%d", pprofPort), nil)
 	}()
 
-	go rf.runElectionTimer()
-	go rf.runHeartbeat()
-	go rf.runStateMachine()
+	wg.Add(1)
+	go rf.runElectionTimer(ctx, &wg)
+	wg.Add(1)
+	go rf.runHeartbeat(ctx, &wg)
+	wg.Add(1)
+	go rf.runStateMachine(ctx, &wg)
 
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
@@ -673,6 +817,21 @@ func main() {
 			info, _ := os.Stat(fmt.Sprintf("node_%d.bitcask", rf.id))
 			fmt.Printf("\nDisk Usage: %d bytes\n", info.Size())
 			fmt.Printf("--------------------------------\n\n")
+		case "CANCEL":
+			rf.logger.Info("Broadcasting shutdown signal to cluster...")
+			for _, peer := range rf.peers {
+				client, err := rpc.Dial("tcp", "localhost:"+peer)
+				if err == nil {
+					client.Go("Raft.ShutdownRemote", &struct{}{}, &struct{}{}, nil)
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+			rf.logger.Info("Shutting down local node")
+			rf.cancel()
+			listener.Close()
+			rf.db.Close()
+			wg.Wait()
+			os.Exit(0)
 		default:
 			rf.SubmitCommand(text)
 		}
